@@ -35,16 +35,14 @@ namespace OneNoteMarkdown
             bar.RenderMode = ToolStripRenderMode.System;
             bar.BackColor = Color.White;
             bar.Padding = new Padding(10, 8, 10, 8);
-            Command(bar, "Mở file .md", OpenFile);
-            ToolStripButton publish = Command(bar, "Publish", PublishFile);
+            Command(bar, "Mở file .md", delegate { OpenFile(); });
+            ToolStripButton publish = Command(bar, "Import file", PublishFile);
             publish.ForeColor = Theme.Accent;
             publish.Font = new Font(Font, FontStyle.Bold);
-            Command(bar, "Publish thư mục", PublishFolder);
+            Command(bar, "Import folder", PublishFolder);
             bar.Items.Add(new ToolStripSeparator());
-            Command(bar, "Cập nhật trang", UpdatePage);
-            Command(bar, "Export trang ra .md", ExportPage);
-            bar.Items.Add(new ToolStripSeparator());
-            Command(bar, "Mục lục cạnh OneNote", ShowNav);
+            Command(bar, "Cập nhật từ file", UpdatePage);
+            Command(bar, "Export ra file .md", ExportPage);
 
             fileNav.Dock = DockStyle.Fill;
             fileNav.Chosen += delegate(object id) { ScrollPreview((string)id); };
@@ -108,15 +106,6 @@ namespace OneNoteMarkdown
             return button;
         }
 
-        NavPanel panel;
-
-        void ShowNav()
-        {
-            NavPanel.Remember(true);
-            if (panel == null || panel.IsDisposed) panel = new NavPanel();
-            panel.Show();
-        }
-
         Publisher Publisher
         {
             get
@@ -126,12 +115,14 @@ namespace OneNoteMarkdown
             }
         }
 
-        public void OpenFile()
+        public bool OpenFile()
         {
             using (OpenFileDialog dialog = new OpenFileDialog())
             {
                 dialog.Filter = "Markdown (*.md)|*.md|Tất cả file (*.*)|*.*";
-                if (dialog.ShowDialog(this) == DialogResult.OK) LoadFile(dialog.FileName);
+                if (dialog.ShowDialog(this) != DialogResult.OK) return false;
+                LoadFile(dialog.FileName);
+                return true;
             }
         }
 
@@ -199,38 +190,61 @@ namespace OneNoteMarkdown
             }
         }
 
+        // The chosen section id (or notebook id for a folder), null when cancelled.
+        string Ask(string title, string source, bool chooseSection)
+        {
+            List<Place> places = null;
+            Run("Đang đọc danh sách notebook…", delegate
+            {
+                places = Publisher.Places();
+                return "";
+            });
+            if (places == null) return null;
+            using (TargetDialog dialog = new TargetDialog(places, title, source, chooseSection))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return null;
+                return chooseSection ? dialog.SectionId : dialog.NotebookId;
+            }
+        }
+
         public void PublishFile()
         {
             if (file == null) OpenFile();
             if (file == null) return;
-            string question = "Publish \"" + Path.GetFileName(file) + "\" vào section đang chọn trong OneNote?";
-            if (MessageBox.Show(this, question, Text, MessageBoxButtons.OKCancel) != DialogResult.OK) return;
-            Run("Đang publish…", delegate
+            string section = Ask("Import file", "File: " + Path.GetFileName(file), true);
+            if (section == null) return;
+            Run("Đang import…", delegate
             {
-                Publisher.PublishFile(file);
-                return "Đã publish " + Path.GetFileName(file) + ".";
+                string page = Publisher.PublishFile(file, section);
+                return "Đã import " + Path.GetFileName(file) + " vào " + Publisher.Location(page) + ".";
             });
+        }
+
+        // The ribbon button: pick a file, then choose where it goes.
+        public void PickAndImport()
+        {
+            if (OpenFile()) PublishFile();
         }
 
         public void PublishFolder()
         {
             using (FolderBrowserDialog dialog = new FolderBrowserDialog())
             {
-                dialog.Description = "Chọn thư mục tài liệu; mỗi file .md thành một trang";
+                dialog.Description = "Chọn thư mục chứa các file .md";
                 if (dialog.ShowDialog(this) == DialogResult.OK) PublishFolder(dialog.SelectedPath);
             }
         }
 
         void PublishFolder(string folder)
         {
-            string question = "Publish \"" + folder + "\" vào notebook đang mở?\n\nThư mục → nhóm section, thư mục con → section, sâu hơn → trang con.";
-            if (MessageBox.Show(this, question, Text, MessageBoxButtons.OKCancel) != DialogResult.OK) return;
-            Run("Đang publish thư mục…", delegate
+            string notebook = Ask("Import folder", "Folder: " + folder, false);
+            if (notebook == null) return;
+            Run("Đang import folder…", delegate
             {
                 int count;
-                List<string> errors = Publisher.PublishFolder(folder, out count);
+                List<string> errors = Publisher.PublishFolder(folder, out count, notebook);
                 if (errors.Count > 0) MessageBox.Show(this, string.Join("\n", errors.ToArray()), "Cần xem lại");
-                return "Đã publish " + count + " file, lỗi " + errors.Count + ".";
+                return "Đã import " + count + " file, lỗi " + errors.Count + ".";
             });
         }
 

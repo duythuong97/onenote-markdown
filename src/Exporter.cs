@@ -18,22 +18,32 @@ namespace OneNoteMarkdown
         string assetDir, assetName;
         int images;
 
-        public static void Save(XDocument page, string markdownFile)
+        // The first page is the file's own; each following one is the subpage of a heading.
+        public static void Save(IList<XDocument> pages, string markdownFile)
         {
             Exporter e = new Exporter();
             string full = Path.GetFullPath(markdownFile);
             Directory.CreateDirectory(Path.GetDirectoryName(full));
             e.assetName = Path.GetFileNameWithoutExtension(full) + ".assets";
             e.assetDir = Path.Combine(Path.GetDirectoryName(full), e.assetName);
-            foreach (XElement def in page.Root.Elements(One + "QuickStyleDef"))
-                e.styles[(string)def.Attribute("index")] = (string)def.Attribute("name");
-
-            XElement title = page.Root.Element(One + "Title");
-            if (title != null) e.Block("# " + Text(title.Value));
-            foreach (XElement outline in page.Root.Elements(One + "Outline"))
-                e.Rows(outline.Element(One + "OEChildren"), "");
-            foreach (XElement image in page.Root.Elements(One + "Image")) e.Block(e.Picture(image));
+            foreach (XDocument page in pages) e.Append(page);
             File.WriteAllText(full, Regex.Replace(e.md.ToString(), "\n{3,}", "\n\n").Trim() + "\n", new UTF8Encoding(false));
+        }
+
+        void Append(XDocument page)
+        {
+            styles.Clear();
+            foreach (XElement def in page.Root.Elements(One + "QuickStyleDef"))
+                styles[(string)def.Attribute("index")] = (string)def.Attribute("name");
+
+            int level = 1;
+            foreach (XElement meta in page.Root.Elements(One + "Meta"))
+                if ((string)meta.Attribute("name") == "onm-heading") level = (int)meta.Attribute("content");
+            XElement title = page.Root.Element(One + "Title");
+            if (title != null) Block(new string('#', level) + " " + Regex.Replace(Text(title.Value), @"\*\*", ""));
+            foreach (XElement outline in page.Root.Elements(One + "Outline"))
+                Rows(outline.Element(One + "OEChildren"), "");
+            foreach (XElement image in page.Root.Elements(One + "Image")) Block(Picture(image));
         }
 
         void Block(string text) { md.Append("\n").Append(text).Append("\n"); }
@@ -41,7 +51,7 @@ namespace OneNoteMarkdown
         void Rows(XElement children, string indent)
         {
             if (children == null) return;
-            bool inList = false, skipContents = false;
+            bool inList = false;
             string codeTitle = null;
             foreach (XElement oe in children.Elements(One + "OE"))
             {
@@ -50,11 +60,6 @@ namespace OneNoteMarkdown
                 XElement table = oe.Element(One + "Table");
                 XElement image = oe.Element(One + "Image");
                 string text = t == null ? "" : Content(oe);
-
-                // The publisher's own table of contents is generated, not content.
-                if (text == "**Mục lục**") { skipContents = true; continue; }
-                if (skipContents && table != null) { skipContents = false; continue; }
-                skipContents = false;
 
                 // A code block's title is a paragraph of its own on the page.
                 string bare = text.Trim('*');

@@ -22,6 +22,16 @@ namespace OneNoteMarkdown
         public List<Heading> Headings = new List<Heading>();
     }
 
+    // One OneNote page of a file: the file's own page, or the subpage of an H1 / H2 heading.
+    public class Part
+    {
+        public int PageLevel = 1;
+        public int HeadingLevel;   // 0 for the file's own page
+        public string Slug;
+        public string TitleHtml;
+        public List<XElement> Rows = new List<XElement>();
+    }
+
     // Markdown subset -> OneNote outline rows (one:OE).
     public partial class Markdown
     {
@@ -76,6 +86,46 @@ namespace OneNoteMarkdown
                 md.Blocks(footnotes, md.result.Rows, true);
             }
             return md.result;
+        }
+
+        // Every H1 / H2 starts a subpage; deeper headings stay inside it. OneNote has three page levels,
+        // so H2 is one level below H1 when the file has H1s of its own besides its title.
+        public static List<Part> Split(RenderResult doc)
+        {
+            List<Part> parts = new List<Part> { new Part { TitleHtml = Escape(doc.Title) } };
+            bool underH1 = false;
+            int heading = 0;
+            foreach (XElement row in doc.Rows)
+            {
+                int level = (int?)row.Attribute("quickStyleIndex") ?? 0;
+                if (level == 0 || level > 2)
+                {
+                    if (level > 0) heading++;
+                    parts[parts.Count - 1].Rows.Add(row);
+                    continue;
+                }
+                if (level == 1) underH1 = true;
+                Part part = new Part
+                {
+                    PageLevel = level == 2 && underH1 ? 3 : 2, HeadingLevel = level,
+                    Slug = doc.Headings[heading++].Slug, TitleHtml = row.Element(One + "T").Value
+                };
+                // A list right under the heading is nested in its row.
+                XElement nested = row.Element(One + "OEChildren");
+                if (nested != null)
+                {
+                    XElement holder = Row("");
+                    holder.Add(nested);
+                    part.Rows.Add(holder);
+                }
+                parts.Add(part);
+            }
+            foreach (Part part in parts)
+            {
+                while (part.Rows.Count > 0 && IsSpacer(part.Rows[part.Rows.Count - 1])) part.Rows.RemoveAt(part.Rows.Count - 1);
+                while (part.Rows.Count > 0 && IsSpacer(part.Rows[0])) part.Rows.RemoveAt(0);
+            }
+            return parts;
         }
 
         static void StripComments(List<string> lines)

@@ -10,7 +10,6 @@ namespace OneNoteMarkdown
     {
         public string File;
         public string Section;
-        public int Level = 1;
         public string Title;   // from mkdocs.yml nav; null keeps the file's own title
     }
 
@@ -18,6 +17,7 @@ namespace OneNoteMarkdown
     {
         public string Root;    // folder the pages are relative to
         public string Group;
+        public bool Nested;    // files in subfolders: the sections go into a section group
         public List<PlannedPage> Pages = new List<PlannedPage>();
         public List<string> Problems = new List<string>();
     }
@@ -60,8 +60,8 @@ namespace OneNoteMarkdown
             if (!File.Exists(config))
             {
                 Plan plain = new Plan { Root = root, Group = Name(System.IO.Path.GetFileName(root)) };
-                FromFolders(plain, Files(root));
-                return plain;
+                plain.Pages.AddRange(Files(root).Select(f => new PlannedPage { File = f }));
+                return Sections(plain);
             }
 
             string[] lines = File.ReadAllLines(config);
@@ -70,12 +70,23 @@ namespace OneNoteMarkdown
             if (!Directory.Exists(docs)) throw new InvalidOperationException("Không thấy thư mục tài liệu: " + docs);
             List<string> files = Files(docs);
             Node nav = Nav(lines);
-            if (nav.Children.Count == 0) { FromFolders(plan, files); return plan; }
-
-            Walk(plan, nav.Children, plan.Group, 0);
-            // MkDocs builds pages left out of nav too; they follow in the first section.
+            Walk(plan, nav.Children);
+            // MkDocs builds pages left out of nav too; they follow the listed ones.
             HashSet<string> listed = new HashSet<string>(plan.Pages.Select(p => p.File), StringComparer.OrdinalIgnoreCase);
-            plan.Pages.AddRange(files.Where(f => !listed.Contains(f)).Select(f => new PlannedPage { File = f, Section = plan.Group }));
+            plan.Pages.AddRange(files.Where(f => !listed.Contains(f)).Select(f => new PlannedPage { File = f }));
+            return Sections(plan);
+        }
+
+        // One section per folder, named by its path under the root.
+        static Plan Sections(Plan plan)
+        {
+            DocSet set = new DocSet { Root = plan.Root, Group = plan.Group };
+            foreach (PlannedPage page in plan.Pages)
+            {
+                string[] parts = (set.Relative(page.File) ?? "").Split('/');
+                page.Section = parts.Length < 2 ? plan.Group : Name(string.Join(" - ", parts, 0, parts.Length - 1));
+                if (parts.Length > 1) plan.Nested = true;
+            }
             return plan;
         }
 
@@ -94,23 +105,16 @@ namespace OneNoteMarkdown
             return null;
         }
 
-        static void Walk(Plan plan, List<Node> nodes, string section, int depth)
+        // nav gives the order and the titles.
+        static void Walk(Plan plan, List<Node> nodes)
         {
-            bool hasIndex = nodes.Any(n => n.Path != null && IsIndex(n.Path));
-            // The index of a nav section is the parent page of its other pages.
-            foreach (Node node in nodes.OrderByDescending(n => depth > 0 && n.Path != null && IsIndex(n.Path)))
+            foreach (Node node in nodes)
             {
-                if (node.Path == null)
-                {
-                    Walk(plan, node.Children, depth == 0 ? Name(node.Title) : section, depth + 1);
-                    continue;
-                }
+                if (node.Path == null) { Walk(plan, node.Children); continue; }
                 if (Regex.IsMatch(node.Path, "^[a-z]+://", RegexOptions.IgnoreCase)) continue;
                 string file = System.IO.Path.GetFullPath(System.IO.Path.Combine(plan.Root, node.Path));
                 if (!File.Exists(file)) { plan.Problems.Add("nav trỏ tới file không có: " + node.Path); continue; }
-                if (plan.Pages.Any(p => p.File == file)) continue;
-                int level = Math.Max(1, depth) + (depth > 0 && hasIndex && !IsIndex(node.Path) ? 1 : 0);
-                plan.Pages.Add(new PlannedPage { File = file, Section = section, Level = Math.Min(3, level), Title = node.Title });
+                if (plan.Pages.All(p => p.File != file)) plan.Pages.Add(new PlannedPage { File = file, Title = node.Title });
             }
         }
 
@@ -158,20 +162,6 @@ namespace OneNoteMarkdown
             if (s.Length > 1 && (s[0] == '"' || s[0] == '\'') && s[s.Length - 1] == s[0]) return s.Substring(1, s.Length - 2);
             int comment = s.IndexOf(" #", StringComparison.Ordinal);
             return comment < 0 ? s : s.Substring(0, comment).TrimEnd();
-        }
-
-        // Folder -> section group, subfolder -> section, deeper folders -> subpages.
-        static void FromFolders(Plan plan, List<string> files)
-        {
-            foreach (string file in files)
-            {
-                string[] parts = file.Substring(plan.Root.Length + 1).Split(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
-                int depth = parts.Length - 1;
-                int level = Math.Max(1, depth);
-                if (depth > 0 && !IsIndex(file) && files.Any(o => IsIndex(o) && System.IO.Path.GetDirectoryName(o) == System.IO.Path.GetDirectoryName(file)))
-                    level++;
-                plan.Pages.Add(new PlannedPage { File = file, Section = depth == 0 ? plan.Group : Name(parts[0]), Level = Math.Min(3, level) });
-            }
         }
 
         // index / README first, then files by name, then subfolders.

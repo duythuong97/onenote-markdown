@@ -38,11 +38,10 @@ namespace OneNoteMarkdown
         readonly object gate = new object();
         Control ui;
         ToolForm form;
-        NavPanel nav;
 
         public void OnConnection(object application, int connectMode, object addInInstance, ref Array custom) { }
         public void OnAddInsUpdate(ref Array custom) { }
-        public void OnStartupComplete(ref Array custom) { if (NavPanel.Wanted) Post(OpenNav); }
+        public void OnStartupComplete(ref Array custom) { }
         public void OnDisconnection(int removeMode, ref Array custom) { Shutdown(); }
         public void OnBeginShutdown(ref Array custom) { Shutdown(); }
 
@@ -50,12 +49,11 @@ namespace OneNoteMarkdown
         {
             return "<customUI xmlns='http://schemas.microsoft.com/office/2009/07/customui'><ribbon><tabs>" +
                 "<tab id='onmTab' label='Markdown'><group id='onmGroup' label='Markdown'>" +
-                Button("onmPreview", "Mở và xem trước", "FilePrintPreview", "Preview") +
-                Button("onmFile", "Publish file", "FileOpen", "PublishFile") +
-                Button("onmFolder", "Publish thư mục", "FileSaveAs", "PublishFolder") +
-                Button("onmUpdate", "Cập nhật trang", "Refresh", "UpdatePage") +
-                Button("onmNav", "Ẩn/hiện mục lục", "TableOfContentsGallery", "ShowNav") +
-                Button("onmExport", "Export ra .md", "FileSave", "ExportPage") +
+                Button("onmPreview", "Xem trước file", "FilePrintPreview", "Preview") +
+                Button("onmFile", "Import file", "FileOpen", "PublishFile") +
+                Button("onmFolder", "Import folder", "FileSaveAs", "PublishFolder") +
+                Button("onmUpdate", "Cập nhật từ file", "Refresh", "UpdatePage") +
+                Button("onmExport", "Export ra file .md", "FileSave", "ExportPage") +
                 "</group></tab></tabs></ribbon></customUI>";
         }
 
@@ -66,27 +64,10 @@ namespace OneNoteMarkdown
 
         // Ribbon callbacks, looked up by name through IDispatch.
         public void Preview(object control) { Tool(delegate(ToolForm f) { f.OpenFile(); }); }
-        public void PublishFile(object control) { Tool(delegate(ToolForm f) { f.PublishFile(); }); }
+        public void PublishFile(object control) { Tool(delegate(ToolForm f) { f.PickAndImport(); }); }
         public void PublishFolder(object control) { Tool(delegate(ToolForm f) { f.PublishFolder(); }); }
         public void UpdatePage(object control) { Tool(delegate(ToolForm f) { f.UpdatePage(); }); }
         public void ExportPage(object control) { Tool(delegate(ToolForm f) { f.ExportPage(); }); }
-
-        public void ShowNav(object control)
-        {
-            Post(delegate
-            {
-                bool open = nav != null && !nav.IsDisposed;
-                NavPanel.Remember(!open);
-                if (open) nav.Close();
-                else OpenNav();
-            });
-        }
-
-        void OpenNav()
-        {
-            if (nav == null || nav.IsDisposed) nav = new NavPanel();
-            nav.Show();
-        }
 
         void Tool(Action<ToolForm> action)
         {
@@ -129,7 +110,6 @@ namespace OneNoteMarkdown
             if (ui == null) return;
             ui.BeginInvoke((MethodInvoker)delegate
             {
-                if (nav != null) nav.Close();
                 if (form != null) form.Close();
             });
         }

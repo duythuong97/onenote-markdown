@@ -25,14 +25,16 @@ namespace OneNoteMarkdown
         string Link(string pageId, string objectId);
     }
 
-    public class NavItem
+    // A notebook or a section that files can be imported into.
+    public class Place
     {
-        public int Level;
-        public string Text;
-        public string PageId;
-        public string ObjectId;
+        public string Id;
+        public string Name;
+        public bool Current;       // on screen in OneNote
+        public bool IsNotebook = true;
+        public List<Place> Sections = new List<Place>();
 
-        public override string ToString() { return new string(' ', (Level - 1) * 4) + Text; }
+        public override string ToString() { return Name; }
     }
 
     public class Publisher
@@ -41,6 +43,9 @@ namespace OneNoteMarkdown
         const string TitleMeta = "onm-title";
         const string SetMeta = "onm-doc";
         const string PathMeta = "onm-path";
+        // Only on the subpages of a file: the anchor and the level of the heading each one starts with.
+        const string PartMeta = "onm-part";
+        const string HeadingMeta = "onm-heading";
         static readonly XNamespace One = Markdown.One;
         readonly IOneNote app;
 
@@ -63,37 +68,89 @@ namespace OneNoteMarkdown
             return id;
         }
 
-        public string PublishFile(string path)
+        // Open notebooks with their sections, then the sections opened on their own.
+        public List<Place> Places()
+        {
+            XElement root = XDocument.Parse(app.Hierarchy("")).Root;
+            List<Place> places = new List<Place>();
+            foreach (XElement notebook in root.Elements(One + "Notebook"))
+                places.Add(PlaceOf(notebook, (string)notebook.Attribute("nickname") ?? (string)notebook.Attribute("name"), true));
+            foreach (XElement open in root.Elements(One + "OpenSections"))
+            {
+                Place loose = PlaceOf(open, "Open Sections", false);
+                if (loose.Sections.Count > 0) places.Add(loose);
+            }
+            return places;
+        }
+
+        static Place PlaceOf(XElement element, string name, bool notebook)
+        {
+            Place place = new Place { Id = (string)element.Attribute("ID"), Name = name, IsNotebook = notebook };
+            foreach (XElement section in element.Descendants(One + "Section"))
+            {
+                // Deleted, password-locked and read-only sections cannot take pages.
+                if (section.AncestorsAndSelf().Any(e => IsSet(e, "isRecycleBin") || IsSet(e, "isInRecycleBin"))
+                    || IsSet(section, "locked") || IsSet(section, "readOnly")) continue;
+                string path = string.Join(" / ", section.AncestorsAndSelf().TakeWhile(e => e != element).Reverse()
+                    .Select(e => (string)e.Attribute("name")).ToArray());
+                place.Sections.Add(new Place { Id = (string)section.Attribute("ID"), Name = path, Current = IsSet(section, "isCurrentlyViewed") });
+            }
+            place.Current = IsSet(element, "isCurrentlyViewed") || place.Sections.Any(s => s.Current);
+            return place;
+        }
+
+        static bool IsSet(XElement element, string attribute) { return (string)element.Attribute(attribute) == "true"; }
+
+        // "Notebook / Section" of a page, to tell where it ended up.
+        public string Location(string pageId)
+        {
+            XElement page = PageNode(XDocument.Parse(app.Hierarchy("")).Root, pageId);
+            return string.Join(" / ", page.Ancestors().Where(e => e.Attribute("name") != null).Reverse()
+                .Select(e => (string)e.Attribute("nickname") ?? (string)e.Attribute("name")).ToArray());
+        }
+
+        // Without a section id the file goes to the section on screen.
+        public string PublishFile(string path, string sectionId = null)
         {
             string full = Path.GetFullPath(path);
             XDocument all = XDocument.Parse(app.Hierarchy(""));
-            XElement section = ViewedIn(all, "Section");
+            XElement section = sectionId == null ? ViewedIn(all, "Section")
+                : all.Descendants(One + "Section").First(e => (string)e.Attribute("ID") == sectionId);
             // The file keeps its page wherever it is in the notebook.
             XElement scope = section.Ancestors(One + "Notebook").FirstOrDefault() ?? section;
             DocSet set = SetOf(full, scope);
             Dictionary<string, string> sources = Sources(scope, set);
             string pageId;
             if (sources.TryGetValue(full, out pageId)) Write(full, pageId, set);
-            else pageId = NewPage((string)section.Attribute("ID"), full, set);
+            else
+            {
+                List<KeyValuePair<string, int>> pages;
+                pageId = NewPage((string)section.Attribute("ID"), full, set, null, out pages);
+            }
             sources[full] = pageId;
             ResolveFileLinks(full, pageId, sources);
             return pageId;
         }
 
-        // The folder becomes a section group, its subfolders sections, deeper folders subpages;
-        // a mkdocs.yml decides order, titles and sections instead.
+        // Each folder becomes a section (in a section group when there are subfolders), each file a page,
+        // each H1 / H2 a subpage; a mkdocs.yml decides order and titles.
         // Returns one message per problem; the other files are still published.
-        public List<string> PublishFolder(string folder, out int published)
+        // Without a notebook id the folder goes to the notebook on screen.
+        public List<string> PublishFolder(string folder, out int published, string notebookId = null)
         {
-            XElement notebook = ViewedIn(XDocument.Parse(app.Hierarchy("")), "Section").Ancestors(One + "Notebook").FirstOrDefault();
+            XDocument all = XDocument.Parse(app.Hierarchy(""));
+            XElement notebook = notebookId == null
+                ? ViewedIn(all, "Section").Ancestors(One + "Notebook").FirstOrDefault()
+                : all.Descendants(One + "Notebook").First(e => (string)e.Attribute("ID") == notebookId);
             if (notebook == null) throw new InvalidOperationException("Hãy chọn một section nằm trong notebook (không phải Open Sections).");
             Plan plan = MkDocs.Read(folder);
             if (plan.Pages.Count == 0) throw new InvalidOperationException("Thư mục không có file .md nào.");
 
             string root = plan.Root;
-            string groupId = app.Open((string)notebook.Attribute("ID"), plan.Group, false);
+            string parentId = (string)notebook.Attribute("ID");
+            if (plan.Nested) parentId = app.Open(parentId, plan.Group, false);
             DocSet set = new DocSet { Root = root, Group = plan.Group };
-            Dictionary<string, string> sources = Sources(XDocument.Parse(app.Hierarchy(groupId)).Root, set);
+            Dictionary<string, string> sources = Sources(notebook, set);
             Dictionary<string, List<KeyValuePair<string, int>>> sections = new Dictionary<string, List<KeyValuePair<string, int>>>();
             Dictionary<string, string> written = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             List<string> errors = new List<string>(plan.Problems);
@@ -103,14 +160,20 @@ namespace OneNoteMarkdown
                 string file = planned.File;
                 try
                 {
-                    string sectionId = app.Open(groupId, planned.Section + ".one", true);
-                    string pageId;
-                    if (sources.TryGetValue(file, out pageId)) Write(file, pageId, set, planned.Title);
-                    else pageId = NewPage(sectionId, file, set, planned.Title);
+                    string pageId, sectionId = null;
+                    List<KeyValuePair<string, int>> pages;
+                    if (sources.TryGetValue(file, out pageId)) pages = Write(file, pageId, set, planned.Title);
+                    else
+                    {
+                        sectionId = app.Open(parentId, planned.Section + ".one", true);
+                        pageId = NewPage(sectionId, file, set, planned.Title, out pages);
+                    }
                     sources[file] = pageId;
                     written[file] = pageId;
+                    // A page that was moved by hand is ordered where it is now.
+                    sectionId = sectionId ?? (string)PageNode(NotebookOf(pageId), pageId).Parent.Attribute("ID");
                     if (!sections.ContainsKey(sectionId)) sections[sectionId] = new List<KeyValuePair<string, int>>();
-                    sections[sectionId].Add(new KeyValuePair<string, int>(pageId, planned.Level));
+                    sections[sectionId].AddRange(pages);
                 }
                 catch (Exception e) { errors.Add(file.Substring(root.Length + 1) + ": " + e.Message); }
             }
@@ -135,10 +198,10 @@ namespace OneNoteMarkdown
         }
 
         // A page that could not be filled is removed again, not left empty.
-        string NewPage(string sectionId, string file, DocSet set, string title = null)
+        string NewPage(string sectionId, string file, DocSet set, string title, out List<KeyValuePair<string, int>> pages)
         {
             string pageId = app.CreatePage(sectionId);
-            try { Write(file, pageId, set, title); }
+            try { pages = Write(file, pageId, set, title); }
             catch
             {
                 try { app.DeletePage(pageId); }
@@ -153,64 +216,149 @@ namespace OneNoteMarkdown
         {
             XElement section = XDocument.Parse(app.Hierarchy(sectionId)).Root;
             Dictionary<string, XElement> pages = section.Elements(One + "Page").ToDictionary(e => (string)e.Attribute("ID"));
-            XElement arranged = new XElement(One + "Section", new XAttribute(XNamespace.Xmlns + "one", One.NamespaceName),
-                new XAttribute("ID", sectionId));
+            List<XElement> arranged = new List<XElement>();
             foreach (KeyValuePair<string, int> entry in order)
             {
                 XElement page;
                 if (!pages.TryGetValue(entry.Key, out page)) continue;
                 pages.Remove(entry.Key);
-                XElement copy = new XElement(page);
-                copy.SetAttributeValue("pageLevel", entry.Value);
-                arranged.Add(copy);
+                arranged.Add(Leveled(page, entry.Value));
             }
-            foreach (XElement page in pages.Values) arranged.Add(new XElement(page));
-            app.UpdateHierarchy(arranged.ToString(SaveOptions.DisableFormatting));
+            arranged.AddRange(pages.Values.Select(p => new XElement(p)));
+            Reorder(sectionId, arranged);
+        }
+
+        // The pages of one file stay together, where its own page already is.
+        void Place(string sectionId, List<KeyValuePair<string, int>> block)
+        {
+            XElement section = XDocument.Parse(app.Hierarchy(sectionId)).Root;
+            Dictionary<string, XElement> pages = section.Elements(One + "Page").ToDictionary(e => (string)e.Attribute("ID"));
+            HashSet<string> moving = new HashSet<string>(block.Select(b => b.Key));
+            List<XElement> arranged = new List<XElement>();
+            foreach (XElement page in section.Elements(One + "Page"))
+            {
+                string id = (string)page.Attribute("ID");
+                if (id == block[0].Key)
+                {
+                    foreach (KeyValuePair<string, int> entry in block)
+                        if (pages.ContainsKey(entry.Key)) arranged.Add(Leveled(pages[entry.Key], entry.Value));
+                }
+                else if (!moving.Contains(id)) arranged.Add(new XElement(page));
+            }
+            Reorder(sectionId, arranged);
+        }
+
+        static XElement Leveled(XElement page, int level)
+        {
+            XElement copy = new XElement(page);
+            copy.SetAttributeValue("pageLevel", level);
+            return copy;
+        }
+
+        void Reorder(string sectionId, List<XElement> pages)
+        {
+            app.UpdateHierarchy(new XElement(One + "Section", new XAttribute(XNamespace.Xmlns + "one", One.NamespaceName),
+                new XAttribute("ID", sectionId), pages).ToString(SaveOptions.DisableFormatting));
         }
 
         // Returns the links that had no published page; they become plain text.
-        List<string> ResolveFileLinks(string source, string pageId, Dictionary<string, string> sources)
+        List<string> ResolveFileLinks(string source, string mainId, Dictionary<string, string> sources)
         {
             List<string> missing = new List<string>();
-            XDocument page = Page(pageId);
-            bool changed = false;
-            foreach (XElement text in page.Descendants(One + "T"))
+            foreach (string pageId in FilePages(mainId))
             {
-                if (text.Value.IndexOf(Markdown.FileHost, StringComparison.Ordinal) < 0) continue;
-                string html = Regex.Replace(text.Value, @"<a\s+href\s*=\s*([""'])" + Regex.Escape(Markdown.FileHost) + @"(.*?)\1[^>]*>(.*?)</a>", delegate(Match m)
+                XDocument page = Page(pageId);
+                bool changed = false;
+                foreach (XElement text in page.Descendants(One + "T"))
                 {
-                    string target = Uri.UnescapeDataString(m.Groups[2].Value);
-                    int hash = target.IndexOf('#');
-                    string anchor = hash < 0 ? "" : target.Substring(hash + 1).ToLowerInvariant();
-                    if (hash >= 0) target = target.Substring(0, hash);
-                    string full = Path.GetFullPath(Markdown.Locate(Path.GetDirectoryName(source), target));
-                    string targetId;
-                    if (!sources.TryGetValue(full, out targetId)) { missing.Add(target); return m.Groups[3].Value; }
-                    string objectId = "";
-                    if (anchor.Length > 0)
-                        foreach (KeyValuePair<string, string> heading in Anchors(Page(targetId)))
-                            if (heading.Value == anchor) objectId = heading.Key;
-                    return "<a href=\"" + Markdown.Escape(app.Link(targetId, objectId)) + "\">" + m.Groups[3].Value + "</a>";
-                }, RegexOptions.Singleline);
-                text.ReplaceNodes(new XCData(html));
-                changed = true;
+                    if (text.Value.IndexOf(Markdown.FileHost, StringComparison.Ordinal) < 0) continue;
+                    string html = Regex.Replace(text.Value, @"<a\s+href\s*=\s*([""'])" + Regex.Escape(Markdown.FileHost) + @"(.*?)\1[^>]*>(.*?)</a>", delegate(Match m)
+                    {
+                        string target = Uri.UnescapeDataString(m.Groups[2].Value);
+                        int hash = target.IndexOf('#');
+                        string anchor = hash < 0 ? "" : target.Substring(hash + 1).ToLowerInvariant();
+                        if (hash >= 0) target = target.Substring(0, hash);
+                        string full = Path.GetFullPath(Markdown.Locate(Path.GetDirectoryName(source), target));
+                        string targetId;
+                        if (!sources.TryGetValue(full, out targetId)) { missing.Add(target); return m.Groups[3].Value; }
+                        string objectId = "";
+                        if (anchor.Length > 0)
+                        {
+                            Anchor found = Anchors(FilePages(targetId)).FirstOrDefault(a => a.Slug == anchor);
+                            if (found != null) { targetId = found.PageId; objectId = found.ObjectId; }
+                        }
+                        return "<a href=\"" + Markdown.Escape(app.Link(targetId, objectId)) + "\">" + m.Groups[3].Value + "</a>";
+                    }, RegexOptions.Singleline);
+                    text.ReplaceNodes(new XCData(html));
+                    changed = true;
+                }
+                if (changed) app.Update(page.ToString(SaveOptions.DisableFormatting));
             }
-            if (changed) app.Update(page.ToString(SaveOptions.DisableFormatting));
             return missing;
         }
 
-        // Heading object id -> anchor slug.
-        static List<KeyValuePair<string, string>> Anchors(XDocument page)
+        class Anchor
+        {
+            public string PageId;
+            public string ObjectId;
+            public string Slug;
+        }
+
+        // The anchors of one file, numbered across its pages the way they are in the file.
+        List<Anchor> Anchors(List<string> filePages)
         {
             Dictionary<string, int> slugs = new Dictionary<string, int>();
-            List<KeyValuePair<string, string>> anchors = new List<KeyValuePair<string, string>>();
-            foreach (XElement oe in Headings(page, true))
+            List<Anchor> anchors = new List<Anchor>();
+            foreach (string pageId in filePages)
             {
-                XElement text = oe.Element(One + "T");
-                string plain = text == null ? "" : WebUtility.HtmlDecode(Regex.Replace(text.Value, "<[^>]+>", "")).Trim();
-                anchors.Add(new KeyValuePair<string, string>((string)oe.Attribute("objectID"), Markdown.UniqueSlug(slugs, plain)));
+                XDocument page = Page(pageId);
+                // A subpage's title is a heading of the file.
+                if (Meta(page.Root, PartMeta) != null)
+                    anchors.Add(new Anchor { PageId = pageId, ObjectId = "", Slug = Markdown.UniqueSlug(slugs, Plain(page.Root.Element(One + "Title"))) });
+                foreach (XElement oe in Headings(page))
+                    anchors.Add(new Anchor { PageId = pageId, ObjectId = (string)oe.Attribute("objectID"), Slug = Markdown.UniqueSlug(slugs, Plain(oe.Element(One + "T"))) });
             }
             return anchors;
+        }
+
+        static string Plain(XElement element)
+        {
+            return element == null ? "" : WebUtility.HtmlDecode(Regex.Replace(element.Value, "<[^>]+>", "")).Trim();
+        }
+
+        // What makes pages belong to the same file: the set and relative path, otherwise the source path.
+        static string Key(string set, string relative, string source)
+        {
+            string key = relative != null ? set + "|" + relative : source;
+            return key == null ? null : key.ToLowerInvariant();
+        }
+
+        static string Key(XElement page) { return Key(Meta(page, SetMeta), Meta(page, PathMeta), SourceOf(page)); }
+
+        static XElement PageNode(XElement scope, string pageId)
+        {
+            return scope.DescendantsAndSelf(One + "Page").First(e => (string)e.Attribute("ID") == pageId);
+        }
+
+        // A file's own page followed by its subpages.
+        List<string> FilePages(string mainId)
+        {
+            XElement notebook = NotebookOf(mainId);
+            string key = Key(PageNode(notebook, mainId));
+            List<string> pages = new List<string> { mainId };
+            if (key != null)
+                pages.AddRange(Published(notebook).Where(p => Meta(p, PartMeta) != null && Key(p) == key).Select(p => (string)p.Attribute("ID")));
+            return pages;
+        }
+
+        // The file's own page, for a page that may be one of its subpages; null when that page is gone.
+        string MainPage(string pageId)
+        {
+            XElement notebook = NotebookOf(pageId);
+            XElement page = PageNode(notebook, pageId);
+            if (Meta(page, PartMeta) == null) return pageId;
+            XElement main = Published(notebook).FirstOrDefault(p => Meta(p, PartMeta) == null && Key(p) == Key(page));
+            return main == null ? null : (string)main.Attribute("ID");
         }
 
         public string UpdateCurrent()
@@ -219,35 +367,39 @@ namespace OneNoteMarkdown
             string source = SourceOf(Page(pageId).Root);
             if (source == null) throw new InvalidOperationException("Trang này không được tạo từ file Markdown.");
             if (!File.Exists(source))
-                throw new InvalidOperationException("File nguồn không có trên máy này: " + source + "\nDùng Publish và chọn file đó trong bộ tài liệu của bạn.");
-            XElement notebook = NotebookOf(pageId);
+                throw new InvalidOperationException("File nguồn không có trên máy này: " + source + "\nDùng Import file và chọn file đó trong thư mục tài liệu của bạn.");
+            string mainId = MainPage(pageId);
+            if (mainId == null) throw new InvalidOperationException("Không thấy trang chính của file này. Dùng Import file và chọn lại file đó.");
+            XElement notebook = NotebookOf(mainId);
             DocSet set = SetOf(source, notebook);
-            Write(source, pageId, set);
-            ResolveFileLinks(source, pageId, Sources(notebook, set));
-            return pageId;
+            Write(source, mainId, set);
+            ResolveFileLinks(source, mainId, Sources(NotebookOf(mainId), set));
+            return mainId;
         }
 
         // The notebook holding a page, or its section when it is in no notebook.
         XElement NotebookOf(string pageId)
         {
-            XElement page = XDocument.Parse(app.Hierarchy("")).Descendants(One + "Page").First(e => (string)e.Attribute("ID") == pageId);
+            XElement page = PageNode(XDocument.Parse(app.Hierarchy("")).Root, pageId);
             return page.Ancestors(One + "Notebook").FirstOrDefault() ?? page.Parent;
         }
 
         public string CurrentPageTitle()
         {
-            XElement title = Page(CurrentPage()).Root.Element(One + "Title");
-            string html = title == null ? "" : title.Value;
-            string text = WebUtility.HtmlDecode(Regex.Replace(html, "<[^>]+>", "")).Trim();
+            string pageId = CurrentPage();
+            string text = Plain(Page(MainPage(pageId) ?? pageId).Root.Element(One + "Title"));
             return text.Length > 0 ? text : "page";
         }
 
+        // The whole file, whichever of its pages is on screen.
         public void ExportCurrent(string markdownFile)
         {
             string pageId = CurrentPage();
-            XDocument page = XDocument.Parse(app.PageContent(pageId, true));
-            RestoreLinks(pageId, page);
-            Exporter.Save(page, markdownFile);
+            string mainId = MainPage(pageId);
+            List<string> ids = mainId == null ? new List<string> { pageId } : FilePages(mainId);
+            List<XDocument> pages = ids.Select(id => XDocument.Parse(app.PageContent(id, true))).ToList();
+            RestoreLinks(ids, pages);
+            Exporter.Save(pages, markdownFile);
         }
 
         static string ObjectKey(string link)
@@ -256,42 +408,50 @@ namespace OneNoteMarkdown
             return m.Success ? m.Value : null;
         }
 
-        // Links to headings go back to #anchors, links to other published pages to relative paths.
-        void RestoreLinks(string pageId, XDocument page)
+        // Keys read from links: OneNote rewrites hrefs, the ids in them stay.
+        Dictionary<string, string> AnchorsByLink(List<string> filePages)
         {
-            List<XElement> texts = page.Descendants(One + "T").Where(t => t.Value.Contains("onenote:")).ToList();
-            if (texts.Count == 0) return;
-            XElement current = page.Root;
-            string source = SourceOf(current);
-            // Keys read from links: OneNote rewrites hrefs, the ids in them stay.
-            Dictionary<string, string> anchors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (KeyValuePair<string, string> heading in Anchors(page))
+            Dictionary<string, string> found = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Anchor anchor in Anchors(filePages))
             {
-                string key = ObjectKey(app.Link(pageId, heading.Key));
-                if (key != null) anchors[key] = "#" + heading.Value;
+                string link = app.Link(anchor.PageId, anchor.ObjectId);
+                found[PageKey(link) + ObjectKey(link)] = anchor.Slug;
             }
+            return found;
+        }
+
+        // Links to headings go back to #anchors, links to other published files to relative paths.
+        void RestoreLinks(List<string> ids, List<XDocument> pages)
+        {
+            List<XElement> texts = pages.SelectMany(p => p.Descendants(One + "T")).Where(t => t.Value.Contains("onenote:")).ToList();
+            if (texts.Count == 0) return;
+            XElement current = pages[0].Root;
+            Dictionary<string, string> own = AnchorsByLink(ids);
             Dictionary<string, XElement> others = new Dictionary<string, XElement>(StringComparer.OrdinalIgnoreCase);
-            if (source != null)
-                foreach (XElement other in Published(NotebookOf(pageId)))
+            if (SourceOf(current) != null)
+            {
+                List<XElement> published = Published(NotebookOf(ids[0])).ToList();
+                Dictionary<string, XElement> mains = new Dictionary<string, XElement>();
+                foreach (XElement main in published.Where(p => Meta(p, PartMeta) == null)) mains[Key(main)] = main;
+                foreach (XElement other in published)
                 {
-                    if ((string)other.Attribute("ID") == pageId) continue;
+                    XElement main;
+                    if (ids.Contains((string)other.Attribute("ID")) || !mains.TryGetValue(Key(other), out main)) continue;
                     string key = PageKey(app.Link((string)other.Attribute("ID"), ""));
-                    if (key != null) others[key] = other;
+                    if (key != null) others[key] = main;
                 }
+            }
 
             foreach (XElement t in texts)
                 t.ReplaceNodes(new XCData(Regex.Replace(t.Value, @"href\s*=\s*([""'])(onenote:.*?)\1", delegate(Match m)
                 {
                     string link = WebUtility.HtmlDecode(m.Groups[2].Value);
-                    string objectKey = ObjectKey(link), pageKey = PageKey(link), target;
-                    if (objectKey != null && anchors.TryGetValue(objectKey, out target)) return "href=\"" + target + "\"";
+                    string objectKey = ObjectKey(link), pageKey = PageKey(link), slug;
+                    if (pageKey != null && own.TryGetValue(pageKey + objectKey, out slug)) return "href=\"#" + slug + "\"";
                     XElement other;
                     if (pageKey == null || !others.TryGetValue(pageKey, out other)) return m.Value;
-                    target = RelativeLink(current, other);
-                    string otherId = (string)other.Attribute("ID");
-                    if (objectKey != null)
-                        foreach (KeyValuePair<string, string> heading in Anchors(Page(otherId)))
-                            if (ObjectKey(app.Link(otherId, heading.Key)) == objectKey) target += "#" + heading.Value;
+                    string target = RelativeLink(current, other);
+                    if (AnchorsByLink(FilePages((string)other.Attribute("ID"))).TryGetValue(pageKey + objectKey, out slug)) target += "#" + slug;
                     return "href=\"" + target + "\"";
                 }, RegexOptions.Singleline)));
         }
@@ -321,7 +481,7 @@ namespace OneNoteMarkdown
         {
             Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             Dictionary<string, string> byPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (XElement page in Published(scope))
+            foreach (XElement page in Published(scope).Where(p => Meta(p, PartMeta) == null))
             {
                 string id = (string)page.Attribute("ID"), relative = Meta(page, PathMeta);
                 if (set != null && relative != null && string.Equals(Meta(page, SetMeta), set.Group, StringComparison.OrdinalIgnoreCase))
@@ -373,13 +533,14 @@ namespace OneNoteMarkdown
             return null;
         }
 
-        // Replaces the content of a page with the file.
-        void Write(string full, string pageId, DocSet set, string title = null)
+        // Replaces the file's page and its subpages with the file.
+        // Returns the pages in file order with their levels.
+        List<KeyValuePair<string, int>> Write(string full, string mainId, DocSet set, string title = null)
         {
             RenderResult doc = Markdown.Render(File.ReadAllText(full, Encoding.UTF8), Path.GetDirectoryName(full),
                 Path.GetFileNameWithoutExtension(full));
 
-            XElement current = Page(pageId).Root;
+            XElement current = Page(mainId).Root;
             // A title given by mkdocs.yml stays when the page is updated on its own.
             title = title ?? Meta(current, TitleMeta);
             if (title != null) doc.Title = title;
@@ -390,22 +551,67 @@ namespace OneNoteMarkdown
                 relative = Meta(current, PathMeta);
                 setName = Meta(current, SetMeta);
             }
+            List<XElement> shared = new List<XElement>();
+            if (relative != null)
+            {
+                shared.Add(new XElement(One + "Meta", new XAttribute("name", SetMeta), new XAttribute("content", setName)));
+                shared.Add(new XElement(One + "Meta", new XAttribute("name", PathMeta), new XAttribute("content", relative)));
+            }
 
+            XElement notebook = NotebookOf(mainId);
+            string sectionId = (string)PageNode(notebook, mainId).Parent.Attribute("ID");
+            string before = Key(current), after = Key(setName, relative, full);
+            // Subpages written last time, found again by their heading.
+            List<XElement> earlier = Published(notebook).Where(p => Meta(p, PartMeta) != null && (Key(p) == before || Key(p) == after)).ToList();
+            Dictionary<string, string> bySlug = new Dictionary<string, string>();
+            foreach (XElement page in earlier) bySlug[Meta(page, PartMeta)] = (string)page.Attribute("ID");
+
+            List<Part> parts = Markdown.Split(doc);
+            List<XElement> metas = new List<XElement>(shared);
+            if (title != null) metas.Add(new XElement(One + "Meta", new XAttribute("name", TitleMeta), new XAttribute("content", title)));
+            WritePage(mainId, full, parts[0], metas);
+            List<KeyValuePair<string, int>> pages = new List<KeyValuePair<string, int>> { new KeyValuePair<string, int>(mainId, 1) };
+
+            foreach (Part part in parts.Skip(1))
+            {
+                metas = new List<XElement>(shared);
+                metas.Add(new XElement(One + "Meta", new XAttribute("name", PartMeta), new XAttribute("content", part.Slug)));
+                metas.Add(new XElement(One + "Meta", new XAttribute("name", HeadingMeta), new XAttribute("content", part.HeadingLevel)));
+                string pageId;
+                bool isNew = !bySlug.TryGetValue(part.Slug, out pageId);
+                if (isNew) pageId = app.CreatePage(sectionId);
+                try { WritePage(pageId, full, part, metas); }
+                catch
+                {
+                    if (isNew)
+                        try { app.DeletePage(pageId); }
+                        catch (Exception) { }
+                    throw;
+                }
+                pages.Add(new KeyValuePair<string, int>(pageId, part.PageLevel));
+            }
+
+            // Headings that are gone from the file lose their subpage (OneNote keeps it in its recycle bin).
+            HashSet<string> slugs = new HashSet<string>(parts.Skip(1).Select(p => p.Slug));
+            foreach (XElement page in earlier)
+                if (!slugs.Contains(Meta(page, PartMeta))) app.DeletePage((string)page.Attribute("ID"));
+
+            Place(sectionId, pages);
+            LinkAnchors(pages.Select(p => p.Key).ToList());
+            return pages;
+        }
+
+        void WritePage(string pageId, string source, Part part, List<XElement> metas)
+        {
             List<string> old = new List<string>();
-            foreach (XElement outline in current.Elements(One + "Outline"))
+            foreach (XElement outline in Page(pageId).Root.Elements(One + "Outline"))
                 old.Add((string)outline.Attribute("objectID"));
 
             // Write the new content before removing the old, so a failure never leaves the page empty.
-            XDocument built = Build(pageId, full, doc);
-            if (title != null)
-                built.Root.Element(One + "Title").AddBeforeSelf(new XElement(One + "Meta", new XAttribute("name", TitleMeta), new XAttribute("content", title)));
-            if (relative != null)
-                built.Root.Element(One + "Title").AddBeforeSelf(
-                    new XElement(One + "Meta", new XAttribute("name", SetMeta), new XAttribute("content", setName)),
-                    new XElement(One + "Meta", new XAttribute("name", PathMeta), new XAttribute("content", relative)));
+            XDocument built = Build(pageId, source, part);
+            built.Root.Element(One + "Title").AddBeforeSelf(metas.ToArray());
             app.Update(built.ToString(SaveOptions.DisableFormatting));
             foreach (string objectId in old) app.Delete(pageId, objectId);
-            if (doc.Headings.Count > 0) LinkHeadings(pageId, doc);
         }
 
         static XElement Style(int index, string name, string size, string color)
@@ -416,7 +622,7 @@ namespace OneNoteMarkdown
             return style;
         }
 
-        static XDocument Build(string pageId, string source, RenderResult doc)
+        static XDocument Build(string pageId, string source, Part part)
         {
             XElement page = new XElement(One + "Page", new XAttribute(XNamespace.Xmlns + "one", One.NamespaceName),
                 new XAttribute("ID", pageId), new XAttribute("lang", "vi"), Style(0, "PageTitle", "20.0", null));
@@ -424,20 +630,11 @@ namespace OneNoteMarkdown
             for (int level = 1; level <= 6; level++) page.Add(Style(level, "h" + level, sizes[level - 1], "#1F4E79"));
             page.Add(Style(7, "p", "10.5", null));
             page.Add(new XElement(One + "Meta", new XAttribute("name", SourceMeta), new XAttribute("content", source)));
-            XElement title = Markdown.Row(Markdown.Escape(doc.Title));
+            XElement title = Markdown.Row(part.TitleHtml);
             title.SetAttributeValue("quickStyleIndex", 0);
             page.Add(new XElement(One + "Title", title));
 
-            XElement rows = new XElement(One + "OEChildren");
-            if (doc.Headings.Count > 1)
-            {
-                List<XElement> toc = new List<XElement>();
-                foreach (Heading h in doc.Headings) toc.Add(Markdown.Row(TocText(h, null)));
-                XElement box = Markdown.Box(toc, "#EEF4FB", false);
-                box.AddAnnotation("toc");
-                rows.Add(Markdown.Row("<b>Mục lục</b>"), box, Markdown.Row(""));
-            }
-            foreach (XElement row in doc.Rows) rows.Add(row);
+            XElement rows = new XElement(One + "OEChildren", part.Rows.ToArray());
             if (!rows.HasElements) rows.Add(Markdown.Row(""));
             foreach (XElement oe in rows.Descendants(One + "OE"))
                 if (oe.Attribute("quickStyleIndex") == null && oe.Element(One + "T") != null) oe.SetAttributeValue("quickStyleIndex", 7);
@@ -450,90 +647,41 @@ namespace OneNoteMarkdown
             return new XDocument(page);
         }
 
-        static string TocText(Heading h, string link)
+        // Object ids exist only after the first write, so links within the file are added in a second pass.
+        void LinkAnchors(List<string> filePages)
         {
-            string indent = "";
-            for (int i = 1; i < h.Level; i++) indent += "&nbsp;&nbsp;&nbsp;&nbsp;";
-            string text = Markdown.Escape(h.Text);
-            return indent + (link == null ? text : "<a href=\"" + Markdown.Escape(link) + "\">" + text + "</a>");
-        }
-
-        // Object ids exist only after the first write, so links are added in a second pass.
-        void LinkHeadings(string pageId, RenderResult doc)
-        {
-            XDocument page = Page(pageId);
-            List<XElement> targets = Headings(page, true);
-            if (targets.Count != doc.Headings.Count) return;
-
-            Dictionary<string, string> links = new Dictionary<string, string>();
-            List<string> ordered = new List<string>();
-            for (int i = 0; i < targets.Count; i++)
+            Dictionary<string, string> links = null;
+            foreach (string pageId in filePages)
             {
-                string link = app.Link(pageId, (string)targets[i].Attribute("objectID"));
-                ordered.Add(link);
-                links[doc.Headings[i].Slug] = link;
-            }
-
-            if (doc.Headings.Count > 1)
-                foreach (XElement table in page.Descendants(One + "Table"))
+                XDocument page = Page(pageId);
+                List<XElement> texts = page.Descendants(One + "T").Where(t => t.Value.IndexOf(Markdown.AnchorHost, StringComparison.Ordinal) >= 0).ToList();
+                if (texts.Count == 0) continue;
+                if (links == null)
                 {
-                    List<XElement> entries = new List<XElement>(table.Element(One + "Row").Element(One + "Cell")
-                        .Element(One + "OEChildren").Elements(One + "OE"));
-                    if (entries.Count == ordered.Count)
-                        for (int i = 0; i < entries.Count; i++)
-                            entries[i].Element(One + "T").ReplaceNodes(new XCData(TocText(doc.Headings[i], ordered[i])));
-                    break;
+                    links = new Dictionary<string, string>();
+                    foreach (Anchor anchor in Anchors(filePages)) links[anchor.Slug] = app.Link(anchor.PageId, anchor.ObjectId);
                 }
-
-            foreach (XElement text in page.Descendants(One + "T"))
-            {
-                if (text.Value.IndexOf(Markdown.AnchorHost, StringComparison.Ordinal) < 0) continue;
-                string html = Regex.Replace(text.Value, Regex.Escape(Markdown.AnchorHost) + @"([^""'<>\s]*)", delegate(Match m)
+                foreach (XElement text in texts)
                 {
-                    string link;
-                    return links.TryGetValue(Uri.UnescapeDataString(m.Groups[1].Value), out link) ? Markdown.Escape(link) : m.Value;
-                });
-                text.ReplaceNodes(new XCData(html));
+                    string html = Regex.Replace(text.Value, Regex.Escape(Markdown.AnchorHost) + @"([^""'<>\s]*)", delegate(Match m)
+                    {
+                        string link;
+                        // An anchor no heading has (the file's title, a typo) goes to the file's page.
+                        if (!links.TryGetValue(Uri.UnescapeDataString(m.Groups[1].Value), out link)) link = app.Link(filePages[0], "");
+                        return Markdown.Escape(link);
+                    });
+                    text.ReplaceNodes(new XCData(html));
+                }
+                app.Update(page.ToString(SaveOptions.DisableFormatting));
             }
-            app.Update(page.ToString(SaveOptions.DisableFormatting));
         }
 
-        static List<XElement> Headings(XDocument page, bool topLevelOnly)
+        static List<XElement> Headings(XDocument page)
         {
-            Dictionary<string, int> levels = new Dictionary<string, int>();
-            foreach (XElement def in page.Root.Elements(One + "QuickStyleDef"))
-            {
-                Match m = Regex.Match((string)def.Attribute("name") ?? "", "^h([1-6])$");
-                if (m.Success) levels[(string)def.Attribute("index")] = int.Parse(m.Groups[1].Value);
-            }
-            List<XElement> found = new List<XElement>();
-            foreach (XElement oe in page.Descendants(One + "OE"))
-            {
-                string index = (string)oe.Attribute("quickStyleIndex");
-                if (index == null || !levels.ContainsKey(index)) continue;
-                if (topLevelOnly && oe.Parent.Parent.Name != One + "Outline") continue;
-                oe.AddAnnotation((object)levels[index]);
-                found.Add(oe);
-            }
-            return found;
+            HashSet<string> headingStyles = new HashSet<string>(page.Root.Elements(One + "QuickStyleDef")
+                .Where(d => Regex.IsMatch((string)d.Attribute("name") ?? "", "^h[1-6]$")).Select(d => (string)d.Attribute("index")));
+            return page.Descendants(One + "OE")
+                .Where(oe => oe.Parent.Parent.Name == One + "Outline" && headingStyles.Contains((string)oe.Attribute("quickStyleIndex") ?? "")).ToList();
         }
-
-        // Headings of the page on screen, whether it came from Markdown or not.
-        public List<NavItem> Navigation()
-        {
-            string pageId = CurrentPage();
-            List<NavItem> items = new List<NavItem>();
-            foreach (XElement oe in Headings(Page(pageId), false))
-            {
-                StringBuilder text = new StringBuilder();
-                foreach (XElement t in oe.Elements(One + "T")) text.Append(t.Value);
-                string plain = WebUtility.HtmlDecode(Regex.Replace(text.ToString(), "<[^>]+>", "")).Replace(' ', ' ').Trim();
-                if (plain.Length > 0)
-                    items.Add(new NavItem { Level = (int)oe.Annotation<object>(), Text = plain, PageId = pageId, ObjectId = (string)oe.Attribute("objectID") });
-            }
-            return items;
-        }
-
-        public void GoTo(NavItem item) { app.Navigate(item.PageId, item.ObjectId); }
     }
 }

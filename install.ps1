@@ -42,6 +42,6 @@ Set-Key "$classes\$progId" @{ '(default)' = $progId }
 Set-Key "$classes\$progId\CLSID" @{ '(default)' = $clsid }
 Set-Key "$classes\AppID\$clsid" @{ DllSurrogate = '' }
 Set-Key "HKCU:\Software\Microsoft\Office\OneNote\AddIns\$progId" @{
-    FriendlyName = 'Markdown → OneNote'; Description = 'Publish Markdown thành trang OneNote'; LoadBehavior = 3
+    FriendlyName = 'Markdown → OneNote'; Description = 'Import Markdown vào OneNote'; LoadBehavior = 3
 }
 Write-Host 'Đã cài. Mở OneNote, tìm tab "Markdown" trên ribbon.'

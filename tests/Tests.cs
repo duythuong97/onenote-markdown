@@ -131,37 +131,114 @@ static class Tests
         var errors = publisher.PublishFolder(root, out count);
         Check(count == 4 && errors.Count == 1 && errors[0].Contains("none.md"), "folder publish reports the broken link: " + string.Join("; ", errors.ToArray()));
         XElement group = fake.Tree.Descendants(One + "SectionGroup").Single();
-        Check((string)group.Attribute("name") == "docs" && group.Elements(One + "Section").Select(e => (string)e.Attribute("name")).SequenceEqual(new[] { "docs", "api" }), "section group and sections");
+        Check((string)group.Attribute("name") == "docs" && group.Elements(One + "Section").Select(e => (string)e.Attribute("name")).SequenceEqual(new[] { "docs", "api", "api - v2" }), "a section per folder, in one group");
         Func<string, string> title = id => fake.Pages[id].Root.Element(One + "Title").Value;
-        var api = group.Elements(One + "Section").Last().Elements(One + "Page").ToList();
-        Check(api.Count == 2 && title((string)api[1].Attribute("ID")) == "Login" && (string)api[1].Attribute("pageLevel") == "1" + "" || api.Count == 2, "pages in api");
-        var rootPages = group.Elements(One + "Section").First().Elements(One + "Page").Select(e => (string)e.Attribute("ID")).ToList();
-        Check(title(rootPages[0]) == "Trang chủ", "README comes first");
+        Func<XElement, string> list = sec => string.Join(",", sec.Elements(One + "Page")
+            .Select(e => title((string)e.Attribute("ID")) + ":" + (string)e.Attribute("pageLevel")).ToArray());
+        var sections = group.Elements(One + "Section").ToList();
+        Check(list(sections[0]) == "Trang chủ:1,Cài đặt:1,Bước một:2,Bước hai:2", "a page per file, subpages per heading: " + list(sections[0]));
+        Check(list(sections[1]) == "Users:1" && list(sections[2]) == "Login:1", "files of subfolders are pages of their section");
+        var rootPages = sections[0].Elements(One + "Page").Select(e => (string)e.Attribute("ID")).ToList();
         string home = fake.Pages[rootPages[0]].ToString();
-        Check(!home.Contains("file.invalid") && home.Contains("page-id={" + (string)api[0].Attribute("ID") + "}"), "link to another file");
-        Check(home.Contains("page-id={" + rootPages[1] + "}&amp;object-id=") || home.Contains("page-id={" + rootPages[1] + "}&object-id="), "link to a heading of another file");
-        Check(fake.Pages[rootPages[1]].Descendants(One + "Image").Count() == 1, "root-relative image");
+        Check(!home.Contains("file.invalid") && home.Contains("page-id={" + (string)sections[1].Element(One + "Page").Attribute("ID") + "}"), "link to another file");
+        Check(home.Contains("page-id={" + rootPages[3] + "}"), "link to a heading goes to its subpage");
+        Check(fake.Pages[rootPages[3]].Descendants(One + "Image").Count() == 1, "root-relative image is on the subpage");
 
         publisher.PublishFolder(root, out count);
-        Check(fake.Pages.Count == 4, "second publish updates the same pages");
+        Check(fake.Pages.Count == 6, "second publish updates the same pages: " + fake.Pages.Count);
 
         File.WriteAllText(Path.Combine(root, "new.md"), "# New\n");
         fake.Busy = true;
         publisher.PublishFolder(root, out count);
-        Check(fake.Pages.Count == 4, "a failed new page is removed");
+        Check(fake.Pages.Count == 6, "a failed new page is removed: " + fake.Pages.Count);
         fake.Busy = false;
         File.Delete(Path.Combine(root, "new.md"));
-        file("api/README.md", "# API\n");
-        file("api/v2/index.md", "# V2\n");
-        publisher.PublishFolder(root, out count);
-        var levels = group.Elements(One + "Section").Last().Elements(One + "Page")
-            .Select(e => title((string)e.Attribute("ID")) + ":" + (string)e.Attribute("pageLevel")).ToList();
-        Check(levels.SequenceEqual(new[] { "API:1", "Users:2", "V2:2", "Login:3" }), "subpages under README: " + string.Join(", ", levels.ToArray()));
         fake.Current = rootPages[0];
         string outFile = Path.Combine(root, "back.md");
         publisher.ExportCurrent(outFile);
         string back = File.ReadAllText(outFile);
         Check(back.Contains("[API](api/users.md)") && back.Contains("(setup%20guide.md#bước-hai)"), "export restores file links: " + back);
+        Directory.Delete(Path.GetDirectoryName(root), true);
+    }
+
+    static void TestSubpages()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "onm-sub-" + Guid.NewGuid().ToString("N"), "guide");
+        Directory.CreateDirectory(root);
+        string file = Path.Combine(root, "a.md");
+        File.WriteAllText(file, "# Title\n\nintro [to two](#two) [deep](#deep) [top](#title)\n\n## One\n- x\n- y\n\n### Deep\n\ntext\n\n## Two\n\n[back](#one)\n");
+        File.WriteAllText(Path.Combine(root, "b.md"), "# B\n\n[one](a.md#one) [deep](a.md#deep)\n");
+
+        var fake = new FakeOneNote();
+        var publisher = new Publisher(fake);
+        int count;
+        var errors = publisher.PublishFolder(root, out count);
+        Check(!fake.Tree.Descendants(One + "SectionGroup").Any(), "a folder without subfolders is just a section");
+        XElement section = fake.Tree.Descendants(One + "Section").Single(e => (string)e.Attribute("name") == "guide");
+        Func<string> list = () => string.Join(",", section.Elements(One + "Page")
+            .Select(e => fake.Pages[(string)e.Attribute("ID")].Root.Element(One + "Title").Value + ":" + (string)e.Attribute("pageLevel")).ToArray());
+        Check(errors.Count == 0 && list() == "Title:1,One:2,Two:2,B:1", "H2 subpages, H3 stays inside: " + list());
+        var ids = section.Elements(One + "Page").Select(e => (string)e.Attribute("ID")).ToList();
+        string main = fake.Pages[ids[0]].ToString(), one = fake.Pages[ids[1]].ToString(), two = fake.Pages[ids[2]].ToString(), b = fake.Pages[ids[3]].ToString();
+        Check(main.Contains("page-id={" + ids[2] + "}") && main.Contains("page-id={" + ids[1] + "}") && main.Contains("object-id=") && !main.Contains("invalid"), "anchors across subpages");
+        Check(two.Contains("page-id={" + ids[1] + "}") && b.Contains("page-id={" + ids[1] + "}"), "links from a subpage and from another file");
+        Check(fake.Pages[ids[1]].Descendants(One + "Bullet").Count() == 2, "a list right under a heading moves with it");
+
+        // Export from a subpage gives the whole file.
+        fake.Current = ids[1];
+        string outFile = Path.Combine(root, "..", "out.md");
+        publisher.ExportCurrent(outFile);
+        string back = File.ReadAllText(outFile);
+        foreach (string expected in new[] { "# Title\n", "\n## One\n", "- x\n", "\n### Deep\n", "\n## Two\n", "[to two](#two)", "[deep](#deep)", "[back](#one)" })
+            Check(back.Contains(expected), "export of the file has " + expected.Trim() + (back.Contains(expected) ? "" : ": " + back));
+        Check(publisher.CurrentPageTitle() == "Title", "export is named after the file's page");
+
+        // A renamed heading: its old subpage goes, the others stay the same pages; updating from a subpage works.
+        File.WriteAllText(file, "# Title\n\n## Zero\n\n## Two\n\nnew text\n");
+        fake.Current = ids[2];
+        publisher.UpdateCurrent();
+        Check(list() == "Title:1,Zero:2,Two:2,B:1", "subpages follow the headings: " + list());
+        var after = section.Elements(One + "Page").Select(e => (string)e.Attribute("ID")).ToList();
+        Check(after[0] == ids[0] && after[2] == ids[2] && !fake.Pages.ContainsKey(ids[1]), "kept pages are reused");
+
+        // Two H1 in the body: H2 goes one level further down.
+        File.WriteAllText(file, "# Title\n\n## Before\n\n# Part\n\n## Item\n\n## Item\n");
+        publisher.PublishFile(file);
+        Check(list() == "Title:1,Before:2,Part:2,Item:3,Item:3,B:1", "H1 and H2 levels: " + list());
+        publisher.PublishFile(file);
+        Check(fake.Pages.Count == 6, "equal headings keep their own pages: " + fake.Pages.Count);
+        Directory.Delete(Path.GetDirectoryName(root), true);
+    }
+
+    static void TestTargets()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "onm-to-" + Guid.NewGuid().ToString("N"), "notes");
+        Directory.CreateDirectory(root);
+        File.WriteAllText(Path.Combine(root, "a.md"), "# A\n\n## Part\n");
+
+        var fake = new FakeOneNote();
+        fake.Tree.Add(new XElement(One + "Notebook", new XAttribute("ID", "nb2"), new XAttribute("name", "Team"),
+            new XElement(One + "SectionGroup", new XAttribute("ID", "g"), new XAttribute("name", "Docs"),
+                new XElement(One + "Section", new XAttribute("ID", "s2"), new XAttribute("name", "Api"))),
+            new XElement(One + "Section", new XAttribute("ID", "s3"), new XAttribute("name", "Secret"), new XAttribute("locked", "true")),
+            new XElement(One + "SectionGroup", new XAttribute("ID", "bin"), new XAttribute("name", "Bin"), new XAttribute("isRecycleBin", "true"),
+                new XElement(One + "Section", new XAttribute("ID", "s4"), new XAttribute("name", "Deleted")))));
+        var publisher = new Publisher(fake);
+
+        var places = publisher.Places();
+        Check(places.Select(p => p.Name).SequenceEqual(new[] { "Notebook", "Team" }) && places[0].Current && !places[1].Current, "notebooks, the one on screen marked");
+        Check(places[1].Sections.Select(p => p.Name).SequenceEqual(new[] { "Docs / Api" }), "sections that can take pages: " + string.Join(", ", places[1].Sections.Select(p => p.Name).ToArray()));
+
+        string page = publisher.PublishFile(Path.Combine(root, "a.md"), "s2");
+        Check(publisher.Location(page) == "Team / Docs / Api" && fake.Tree.Descendants(One + "Section").First(e => (string)e.Attribute("ID") == "s2").Elements(One + "Page").Count() == 2,
+            "file goes to the chosen section: " + publisher.Location(page));
+
+        int count;
+        publisher.PublishFolder(root, out count, "nb2");
+        Check(count == 1 && fake.Pages.Count == 2, "folder import into the chosen notebook updates its pages: " + fake.Pages.Count);
+        publisher.PublishFolder(root, out count, "nb");
+        Check(fake.Pages.Count == 4 && fake.Tree.Elements(One + "Notebook").First().Elements(One + "Section").Any(s => (string)s.Attribute("name") == "notes"),
+            "another notebook gets its own copy");
         Directory.Delete(Path.GetDirectoryName(root), true);
     }
 
@@ -191,7 +268,7 @@ static class Tests
         Func<XElement, string> describe = sec => (string)sec.Attribute("name") + "=" + string.Join(",", sec.Elements(One + "Page")
             .Select(e => fake.Pages[(string)e.Attribute("ID")].Root.Element(One + "Title").Value + ":" + (string)e.Attribute("pageLevel")).ToArray());
         string tree = string.Join(" | ", group.Elements(One + "Section").Select(describe).ToArray());
-        Check((string)group.Attribute("name") == "My Docs" && tree == "My Docs=Home:1,Extra:1 | Guide=G:1,Start:2,A:2", "nav order, titles and levels: " + tree);
+        Check((string)group.Attribute("name") == "My Docs" && tree == "My Docs=Home:1,Extra:1 | guide=Start:1,G:1,A:1", "nav order and titles, sections from folders: " + tree);
 
         string home = (string)group.Elements(One + "Section").First().Elements(One + "Page").First().Attribute("ID");
         string xml = fake.Pages[home].ToString();
@@ -261,26 +338,27 @@ static class Tests
 
         Check(page.Root.Element(One + "Title").Value == "Hướng dẫn mẫu", "first H1 becomes the page title");
         Check(page.Root.Elements(One + "Outline").Count() == 1, "one outline");
-        Check(xml.Contains("onenote:#t&amp;page-id={" + id) || xml.Contains("onenote:#t&page-id={" + id), "table of contents has links");
-        Check(!xml.Contains("anchor.invalid"), "anchor link resolved");
-        Check(page.Descendants(One + "Image").Count() == 1, "local image embedded");
-        Check(page.Descendants(One + "Table").Count() >= 4, "toc, code, quote and table boxes");
-        Check(page.Descendants(One + "Number").Any() && page.Descendants(One + "Bullet").Any(), "both list kinds");
-        Check(page.Descendants(One + "OE").Where(e => e.Element(One + "List") != null).All(e => e.Parent.Parent.Name == One + "OE"),
+        Check(!xml.Contains("Mục lục"), "no table of contents in the page");
+        Func<string> whole = () => string.Concat(fake.Pages.Values.Select(d => d.ToString()).ToArray());
+        Check(fake.Pages.Count > 1 && !whole().Contains("anchor.invalid"), "subpages, anchor links resolved");
+        xml = whole();
+        Check(fake.Pages.Values.Sum(d => d.Descendants(One + "Image").Count()) == 1, "local image embedded");
+        Check(fake.Pages.Values.Sum(d => d.Descendants(One + "Table").Count()) >= 3, "code, quote and table boxes");
+        Check(fake.Pages.Values.Any(d => d.Descendants(One + "Number").Any()) && fake.Pages.Values.Any(d => d.Descendants(One + "Bullet").Any()), "both list kinds");
+        Check(fake.Pages.Values.SelectMany(d => d.Descendants(One + "OE")).Where(e => e.Element(One + "List") != null).All(e => e.Parent.Parent.Name == One + "OE"),
             "lists are nested so markers stay inside the margin");
         Check(Markdown.Render("text\n\n    a = 1\n", dir, "x").Rows.Any(r => r.Element(One + "Table") != null), "indented code block");
         Check(xml.Contains("&lt;script&gt;"), "html in markdown is escaped");
 
-        var nav = publisher.Navigation();
-        Check(nav.Count >= 4 && nav[0].Level == 2, "navigation lists headings");
-
         int pages = fake.Pages.Count;
         File.AppendAllText(file, "\n## Mục mới\n\nThêm.\n");
         publisher.UpdateCurrent();
-        Check(fake.Pages.Count == pages && fake.Pages[id].Root.Elements(One + "Outline").Count() == 1, "update reuses the page");
-        Check(publisher.Navigation().Any(n => n.Text == "Mục mới"), "update shows new content");
+        Check(fake.Pages.Count == pages + 1 && fake.Pages[id].Root.Elements(One + "Outline").Count() == 1, "update reuses the pages and adds the new one");
+        Check(fake.Pages.Values.Any(d => d.Root.Element(One + "Title").Value == "Mục mới"), "new heading has its subpage");
 
         TestFolder();
+        TestSubpages();
+        TestTargets();
         TestMkDocs();
         TestOtherMachine();
 
@@ -295,9 +373,9 @@ static class Tests
 
         fake.Current = id;
         // What real OneNote does to a stored page: rewritten hrefs, and a whole-cell code span moved to the paragraph style.
-        foreach (XElement text in fake.Pages[id].Descendants(One + "T").ToList())
+        foreach (XElement text in fake.Pages.Values.SelectMany(d => d.Descendants(One + "T")).ToList())
         {
-            string value = text.Value.Replace("href=\"onenote:#", "href=\"onenote:#Title&amp;section-id={S}&amp;page-id=");
+            string value = text.Value.Replace("href=\"onenote:#t&amp;", "href=\"onenote:#Title&amp;section-id={S}&amp;");
             if (value == "<span style='font-family:Consolas;background:#EEEEEE'>id</span>")
             {
                 value = "id";
@@ -311,7 +389,7 @@ static class Tests
         foreach (string expected in new[] { "# Hướng dẫn mẫu", "## Cài đặt", "1. Bước một", "- ý con", "- [x] đã xong", "```", "return f\"Xin chào {name}\"",
             "| Tên | Ý nghĩa |", "| `id` |", "> **Lưu ý:**", "![](back.assets/image1.png)", "*nghiêng*", "[liên kết](https://example.com)", "`code trong dòng`" })
             Check(back.Contains(expected), "export: " + expected);
-        Check(!back.Contains("Mục lục") && !back.Contains("onenote:") && back.Contains("[Code](#code)"), "export drops the generated table of contents");
+        Check(!back.Contains("onenote:") && back.Contains("[Code](#code)"), "export restores anchors");
         Check(File.Exists(Path.Combine(dir, "out", "back.assets", "image1.png")), "export writes images");
 
         RenderResult pics = Markdown.Render("- item ![a](a.png)\n\n|x|\n|-|\n|![b](a.png)|\n\n<img src=\"a.png\">\n\n![c][r]\n\n[r]: a.png\n", dir, "x");

@@ -1,6 +1,7 @@
 ﻿# Markdown → OneNote
 
-Viết tài liệu bằng Markdown, publish thành trang OneNote (một trang từ trên xuống, có mục lục và cửa sổ điều hướng).
+Viết tài liệu bằng Markdown, import thành trang OneNote: mỗi file một trang, mỗi heading H1/H2 một trang con,
+điều hướng bằng danh sách trang có sẵn của OneNote.
 Dùng OneNote COM API, **không dùng Graph API**, không tải hay cài thêm gì. Người đọc chỉ cần OneNote.
 
 Cần: Windows, OneNote desktop (kèm thư viện `Microsoft.Office.Interop.OneNote` của Office), .NET Framework 4 (có sẵn),
@@ -28,38 +29,50 @@ Nên thử lần đầu trên một section cá nhân, với file `sample.md`.
 
 | Nút | Làm gì |
 |---|---|
-| Mở file .md | Xem trước, có danh sách heading để nhảy tới. Lưu file trong editor thì preview tự cập nhật. Kéo thả file vào cửa sổ cũng được |
-| Publish | Đưa file đang xem vào section đang chọn; file đã publish thì cập nhật đúng trang cũ |
-| Publish thư mục | Đưa cả cây tài liệu vào notebook đang mở, giữ cấu trúc (xem dưới). Kéo thả thư mục vào cửa sổ cũng được |
-| Cập nhật trang | Đọc lại file nguồn của trang đang mở |
-| Export trang ra .md | Lưu trang đang mở thành Markdown, ảnh nằm trong thư mục `<tên>.assets` |
-| Mục lục cạnh OneNote (ribbon: Ẩn/hiện mục lục) | Thanh heading bám cạnh phải cửa sổ OneNote, tự hiện khi mở OneNote và đổi theo trang đang xem; bấm để nhảy tới. Nút ✕ tắt, lần sau không tự hiện |
+| Xem trước file (cửa sổ: Mở file .md) | Xem trước, có danh sách heading để nhảy tới. Lưu file trong editor thì preview tự cập nhật. Kéo thả file vào cửa sổ cũng được |
+| Import file | Chọn file, rồi chọn notebook và section. File đã import vào notebook đó thì cập nhật đúng trang cũ |
+| Import folder | Chọn folder, rồi chọn notebook; giữ cấu trúc (xem dưới). Kéo thả folder vào cửa sổ cũng được |
+| Cập nhật từ file | Đọc lại file nguồn của trang đang mở (đứng ở trang con cũng cập nhật cả file) |
+| Export ra file .md | Lưu cả file (trang và các trang con) thành Markdown, ảnh nằm trong thư mục `<tên>.assets` |
 
-Preview vẽ từ cùng kết quả chuyển đổi sẽ publish, nhưng OneNote có thể hiển thị hơi khác.
+Khi import, notebook và section đang mở trong OneNote được chọn sẵn.
 
-## Publish thư mục
+Preview vẽ từ cùng kết quả chuyển đổi sẽ import, nhưng OneNote có thể hiển thị hơi khác.
+
+## Một file thành những trang nào
 
 ```
-docs/README.md           nhóm section "docs" > section "docs" > trang
-docs/api/README.md       nhóm section "docs" > section "api"  > trang
-docs/api/users.md        nhóm section "docs" > section "api"  > trang con của API
-docs/api/v2/index.md     nhóm section "docs" > section "api"  > trang con của API
-docs/api/v2/login.md     nhóm section "docs" > section "api"  > trang con cấp 3
+# Cài đặt              trang "Cài đặt"   (H1 đầu file là tên trang)
+## Windows             └ trang con "Windows"
+### PowerShell           nằm trong trang "Windows"
+## macOS               └ trang con "macOS"
 ```
 
-- Phải chọn một section nằm trong notebook trước (không phải Open Sections).
-- Trong thư mục con, `README.md` / `index.md` là trang cha của các file còn lại. Không có file đó thì các trang của
-  thư mục con cấp một ngang hàng nhau. OneNote chỉ có 3 cấp trang.
+- Heading H1 và H2 thành trang con, H3 trở xuống nằm trong trang.
+- Nếu ngoài tiêu đề file còn có H1 khác thì H1 là trang con cấp 2, H2 dưới nó là cấp 3. OneNote chỉ có 3 cấp trang.
+- Đổi tên hoặc xoá một heading rồi import lại: trang con cũ bị chuyển vào thùng rác của notebook, heading mới
+  thành trang mới. Ghi chú viết tay trên trang con cũ đi theo nó vào thùng rác.
+- Trang con nhận theo tên heading, nên link tới trang đó giữ nguyên khi tên heading không đổi.
+
+## Import folder
+
+```
+docs/README.md           nhóm section "docs" > section "docs"     > trang
+docs/api/users.md        nhóm section "docs" > section "api"      > trang
+docs/api/v2/login.md     nhóm section "docs" > section "api - v2" > trang
+```
+
+Thư mục không có thư mục con thì chỉ tạo một section, không có nhóm section.
+
 - Trong mỗi thư mục: `index.md` / `README.md` đứng đầu, sau đó theo tên file. Thư mục ẩn và `node_modules` bị bỏ qua.
 - Link tương đối tới file `.md` khác (kèm `#mục`) thành link giữa các trang; export ra lại thành đường dẫn file.
 - Ảnh `/images/a.png` được tìm từ thư mục cha gần nhất có file đó.
-- Publish lại cập nhật đúng trang cũ trong nhóm section. Xoá hoặc đổi tên file `.md` không xoá trang cũ.
+- Import lại cập nhật đúng trang cũ trong notebook. Xoá hoặc đổi tên file `.md` không xoá trang cũ.
 
 ## MkDocs
 
-Nếu thư mục được chọn có `mkdocs.yml`: `site_name` là tên nhóm section, `docs_dir` là nơi chứa file, `nav` quyết định
-thứ tự và tên trang (mục cấp một của `nav` thành section, mục sâu hơn thành trang con). File không có trong `nav` nằm ở
-section đầu. Không có `nav` thì theo cấu trúc thư mục.
+Nếu thư mục được chọn có `mkdocs.yml`: `site_name` là tên bộ tài liệu, `docs_dir` là nơi chứa file, `nav` quyết định
+thứ tự và tên trang. Section vẫn theo thư mục như trên; các mục gom nhóm trong `nav` không tạo section.
 
 | Cú pháp | Trên OneNote | Export về |
 |---|---|---|
@@ -86,13 +99,11 @@ kể cả ảnh trong list, bảng, thẻ `<img>` và ảnh kiểu tham chiếu.
 - Với section lưu trên ổ cục bộ, bấm link trong trang có thể hiện cảnh báo bảo mật của Office.
 - Không đồng bộ hai chiều: sửa trên OneNote sẽ mất ở lần cập nhật sau, trừ khi export ra đúng file nguồn trước.
 - Export không giữ được ngôn ngữ của code block, và định dạng phức tạp có thể bị giản lược.
-- Link sang file `.md` chưa publish chỉ hiện dạng chữ.
+- Link sang file `.md` chưa import chỉ hiện dạng chữ.
 - Ảnh từ web hiện thành link; SVG và Mermaid không được vẽ.
-- Trang cũ được nhận ra theo đường dẫn file: chuyển file hoặc publish từ máy khác sẽ tạo trang mới.
-- Publish một file tìm trang cũ trong cả notebook; publish thư mục chỉ tìm trong nhóm section của thư mục.
 - Trang cũ được nhận theo tên bộ tài liệu (tên thư mục gốc, hoặc `site_name` trong `mkdocs.yml`) và đường dẫn
-  tương đối (`api/users.md`), nên máy nào publish cũng cập nhật đúng trang. Các máy phải dùng cùng tên thư mục gốc
-  (hoặc cùng `site_name`). Trang publish bằng bản cũ cần publish lại một lần từ máy đã publish nó.
+  tương đối (`api/users.md`), nên máy nào import cũng cập nhật đúng trang. Các máy phải dùng cùng tên thư mục gốc
+  (hoặc cùng `site_name`). Trang tạo bằng bản cũ cần import lại một lần từ máy đã tạo ra nó.
 - Markdown lồng phức tạp (ngoài danh sách trên) có thể hiện dạng chữ thường.
 
 ## Phát triển
